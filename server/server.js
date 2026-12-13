@@ -232,34 +232,112 @@ app.use((req, res, next) => {
 app.use(express.json());
 
 let ytmusicInstance = null;
+let ytmusicInitPromise = null;
 const cache = new Map();
-const CACHE_TTL = 30 * 60 * 1000; // 30 minutes
+const inFlightRequests = new Map();
+const CACHE_TTL = 30 * 60 * 1000; // 30 minutes default
+const MAX_CACHE_ENTRIES = 1500;
 
 function getCached(key) {
   const item = cache.get(key);
   if (!item) return null;
-  if (Date.now() - item.time > CACHE_TTL) {
+  if (Date.now() > item.expiresAt) {
     cache.delete(key);
     return null;
   }
   return item.data;
 }
 
-function setCache(key, data) {
-  cache.set(key, { time: Date.now(), data });
+function setCache(key, data, ttlMs = CACHE_TTL) {
+  const ttl = typeof ttlMs === 'number' && ttlMs > 0 ? ttlMs : CACHE_TTL;
+  if (cache.size >= MAX_CACHE_ENTRIES && !cache.has(key)) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, { expiresAt: Date.now() + ttl, data });
 }
 
-// Initialize YTMusic instance
+function coalesceInFlight(key, fn) {
+  const existing = inFlightRequests.get(key);
+  if (existing) return existing;
+  const promise = Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      inFlightRequests.delete(key);
+    });
+  inFlightRequests.set(key, promise);
+  return promise;
+}
+
+function isValidYTVideoId(id) {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(id);
+}
+
+// Per-method 403 circuit breaker & timeout wrapper for YTMusic
+const ytMethodCooldownUntil = new Map();
+const YT_COOLDOWN_METHODS = new Set(['getUpNexts', 'getSong', 'getVideo', 'searchArtists', 'getSearchSuggestions']);
+const YT_403_COOLDOWN_MS = 3 * 60 * 1000; // 3 minutes
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
+function wrapYTMusicWithResilience(yt) {
+  return new Proxy(yt, {
+    get(target, prop) {
+      const value = target[prop];
+      if (typeof value !== 'function') return value;
+      const methodName = String(prop);
+      return (...args) => {
+        if (YT_COOLDOWN_METHODS.has(methodName)) {
+          const until = ytMethodCooldownUntil.get(methodName) || 0;
+          if (Date.now() < until) {
+            return Promise.reject(new Error(`403 cooldown active for ${methodName}`));
+          }
+        }
+        const timeoutMs = YT_COOLDOWN_METHODS.has(methodName) ? 4500 : 6500;
+        return withTimeout(
+          Promise.resolve(value.apply(target, args)),
+          timeoutMs,
+          `yt.${methodName}`
+        ).catch((err) => {
+          const msg = err?.message || '';
+          if (YT_COOLDOWN_METHODS.has(methodName) && (msg.includes('403') || err?.status === 403)) {
+            const wasCooling = Date.now() < (ytMethodCooldownUntil.get(methodName) || 0);
+            ytMethodCooldownUntil.set(methodName, Date.now() + YT_403_COOLDOWN_MS);
+            if (!wasCooling) {
+              console.warn(`[YTMusic] ${methodName} hit 403 — cooling down for 3m`);
+            }
+          }
+          throw err;
+        });
+      };
+    }
+  });
+}
+
+// Initialize YTMusic instance (deduplicated)
 async function getYTMusic() {
-  if (!ytmusicInstance) {
-    console.log('Initializing YTMusic...');
-    const ytmusic = new YTMusic();
-    // India region: charts page (FEmusic_charts) & search relevance stay India-first
-    await ytmusic.initialize({ GL: 'IN', HL: 'en' });
-    ytmusicInstance = ytmusic;
-    console.log('YTMusic initialized successfully!');
+  if (ytmusicInstance) return ytmusicInstance;
+  if (!ytmusicInitPromise) {
+    ytmusicInitPromise = (async () => {
+      console.log('Initializing YTMusic...');
+      const ytmusic = new YTMusic();
+      // India region: charts page (FEmusic_charts) & search relevance stay India-first
+      await withTimeout(ytmusic.initialize({ GL: 'IN', HL: 'en' }), 8000, 'yt.initialize');
+      ytmusicInstance = wrapYTMusicWithResilience(ytmusic);
+      console.log('YTMusic initialized successfully!');
+      return ytmusicInstance;
+    })().catch((err) => {
+      ytmusicInitPromise = null;
+      throw err;
+    });
   }
-  return ytmusicInstance;
+  return ytmusicInitPromise;
 }
 
 // Helper to upgrade thumbnails to HD safely
@@ -324,22 +402,34 @@ app.get('/api/home', async (req, res) => {
   const historyKey = (userHistory[0]?.videoId || userHistory[0]?.title || userHistory[0]?.artist || '').toLowerCase().replace(/[^a-z0-9]/g, '');
   const likesKey = userLikes.slice(0, 8).map(l => l?.videoId || '').filter(Boolean).join('_');
   const cacheKey = `home_algo_v9_${userGenres.slice().sort().join('_')}_${userArtists.slice().sort().join('_')}_${historyKey}_${likesKey}_${metaKey}`;
+  const isGuestFeed = userHistory.length === 0 && userLikes.length === 0 && !userName && !userPhoto;
+  const cacheControl = isGuestFeed
+    ? 'public, max-age=120, s-maxage=300, stale-while-revalidate=600'
+    : 'private, max-age=60';
+
   const cached = getCached(cacheKey);
-  if (cached) return res.json(cached);
+  if (cached) {
+    res.set('Cache-Control', cacheControl);
+    return res.json(cached);
+  }
 
   try {
-    const yt = await getYTMusic();
-    const feed = await buildAlgorithmicFeed(
-      yt,
-      { artists: userArtists, genres: userGenres },
-      userHistory,
-      getCached,
-      setCache,
-      userLikes,
-      userMeta
-    );
+    const feed = await coalesceInFlight(cacheKey, async () => {
+      const yt = await getYTMusic();
+      const built = await buildAlgorithmicFeed(
+        yt,
+        { artists: userArtists, genres: userGenres },
+        userHistory,
+        getCached,
+        setCache,
+        userLikes,
+        userMeta
+      );
+      setCache(cacheKey, built, 10 * 60 * 1000); // 10 min cache
+      return built;
+    });
 
-    setCache(cacheKey, feed, 10 * 60 * 1000); // 10 min cache
+    res.set('Cache-Control', cacheControl);
     res.json(feed);
   } catch (err) {
     console.error('Error fetching home feed:', err);
@@ -362,7 +452,10 @@ app.get('/api/search', async (req, res) => {
 
   const cacheKey = `search_${type}_${query.toLowerCase()}_${limit}`;
   const cached = getCached(cacheKey);
-  if (cached) return res.json(cached);
+  if (cached) {
+    res.set('Cache-Control', 'public, max-age=180, s-maxage=300, stale-while-revalidate=600');
+    return res.json(cached);
+  }
 
   // Smart song search: raw query first, re-rank, retry with cleaned query when weak
   async function smartSearchSongs(yt, rawQuery, maxResults) {
@@ -394,39 +487,44 @@ app.get('/api/search', async (req, res) => {
   }
 
   try {
-    const yt = await getYTMusic();
-    let responseData = {};
+    const responseData = await coalesceInFlight(cacheKey, async () => {
+      const yt = await getYTMusic();
+      let data = {};
 
-    if (type === 'song') {
-      responseData.songs = await smartSearchSongs(yt, query, limit);
-    } else if (type === 'album') {
-      const albums = await yt.searchAlbums(query).catch(() => []);
-      responseData.albums = rankSearchAlbums((albums || []).map(formatAlbum).filter(Boolean), query).slice(0, limit);
-    } else if (type === 'playlist') {
-      const playlists = await yt.searchPlaylists(query).catch(() => []);
-      responseData.playlists = rankSearchPlaylists((playlists || []).map(formatPlaylist).filter(Boolean), query).slice(0, limit);
-    } else if (type === 'artist') {
-      const artists = await yt.searchArtists(query).catch(() => []);
-      responseData.artists = rankSearchArtists((artists || []).map(formatArtist).filter(Boolean), query).slice(0, limit);
-    } else {
-      // 'all': fetch songs, albums, playlists, artists concurrently
-      const songsPromise = smartSearchSongs(yt, query, 12);
-      const [albums, playlists, artists] = await Promise.all([
-        yt.searchAlbums(query).catch(() => []),
-        yt.searchPlaylists(query).catch(() => []),
-        yt.searchArtists(query).catch(() => [])
-      ]);
-      const songs = await songsPromise;
+      if (type === 'song') {
+        data.songs = await smartSearchSongs(yt, query, limit);
+      } else if (type === 'album') {
+        const albums = await yt.searchAlbums(query).catch(() => []);
+        data.albums = rankSearchAlbums((albums || []).map(formatAlbum).filter(Boolean), query).slice(0, limit);
+      } else if (type === 'playlist') {
+        const playlists = await yt.searchPlaylists(query).catch(() => []);
+        data.playlists = rankSearchPlaylists((playlists || []).map(formatPlaylist).filter(Boolean), query).slice(0, limit);
+      } else if (type === 'artist') {
+        const artists = await yt.searchArtists(query).catch(() => []);
+        data.artists = rankSearchArtists((artists || []).map(formatArtist).filter(Boolean), query).slice(0, limit);
+      } else {
+        // 'all': fetch songs, albums, playlists, artists concurrently
+        const songsPromise = smartSearchSongs(yt, query, 12);
+        const [albums, playlists, artists] = await Promise.all([
+          yt.searchAlbums(query).catch(() => []),
+          yt.searchPlaylists(query).catch(() => []),
+          yt.searchArtists(query).catch(() => [])
+        ]);
+        const songs = await songsPromise;
 
-      responseData = {
-        songs,
-        albums: rankSearchAlbums((albums || []).map(formatAlbum).filter(Boolean), query).slice(0, 6),
-        playlists: rankSearchPlaylists((playlists || []).map(formatPlaylist).filter(Boolean), query).slice(0, 6),
-        artists: rankSearchArtists((artists || []).map(formatArtist).filter(Boolean), query).slice(0, 6)
-      };
-    }
+        data = {
+          songs,
+          albums: rankSearchAlbums((albums || []).map(formatAlbum).filter(Boolean), query).slice(0, 6),
+          playlists: rankSearchPlaylists((playlists || []).map(formatPlaylist).filter(Boolean), query).slice(0, 6),
+          artists: rankSearchArtists((artists || []).map(formatArtist).filter(Boolean), query).slice(0, 6)
+        };
+      }
 
-    setCache(cacheKey, responseData);
+      setCache(cacheKey, data, 15 * 60 * 1000);
+      return data;
+    });
+
+    res.set('Cache-Control', 'public, max-age=180, s-maxage=300, stale-while-revalidate=600');
     res.json(responseData);
   } catch (err) {
     console.error(`Search error for "${query}":`, err);
@@ -443,7 +541,10 @@ app.get('/api/search/suggestions', async (req, res) => {
 
   const cacheKey = `suggestions_${query.toLowerCase()}`;
   const cached = getCached(cacheKey);
-  if (cached) return res.json(cached);
+  if (cached) {
+    res.set('Cache-Control', 'public, max-age=300, s-maxage=600');
+    return res.json(cached);
+  }
 
   try {
     const yt = await getYTMusic();
@@ -478,6 +579,7 @@ app.get('/api/search/suggestions', async (req, res) => {
     const unique = Array.from(new Set(suggestions || [])).slice(0, 8);
     const result = { suggestions: unique };
     setCache(cacheKey, result, 10 * 60 * 1000);
+    res.set('Cache-Control', 'public, max-age=300, s-maxage=600');
     res.json(result);
   } catch (err) {
     console.error(`Error fetching suggestions for "${query}":`, err);
@@ -567,9 +669,10 @@ app.get('/api/song/:id', async (req, res) => {
     const yt = await getYTMusic();
     let songData = null;
 
-    // 1. Try yt.getSong(id)
-    try {
-      const fullSong = await yt.getSong(id);
+    // 1. Try yt.getSong(id) (only for 11-char YouTube videoIds)
+    if (isValidYTVideoId(id)) {
+      try {
+        const fullSong = await yt.getSong(id);
       if (fullSong && (fullSong.name || fullSong.videoId)) {
         const thumbs = fullSong.thumbnails || [];
         const bestThumb = thumbs[thumbs.length - 1]?.url || thumbs[0]?.url || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
@@ -588,12 +691,15 @@ app.get('/api/song/:id', async (req, res) => {
           type: 'song'
         };
       }
-    } catch (err) {
-      console.warn(`yt.getSong failed for ${id}:`, err.message);
+      } catch (err) {
+        if (!String(err?.message).includes('cooldown')) {
+          console.warn(`yt.getSong failed for ${id}:`, err.message);
+        }
+      }
     }
 
     // 2. Try yt.getVideo(id) if getSong failed
-    if (!songData) {
+    if (!songData && isValidYTVideoId(id)) {
       try {
         const fullVideo = await yt.getVideo(id);
         if (fullVideo && (fullVideo.name || fullVideo.videoId)) {
@@ -615,7 +721,9 @@ app.get('/api/song/:id', async (req, res) => {
           };
         }
       } catch (err) {
-        console.warn(`yt.getVideo failed for ${id}:`, err.message);
+        if (!String(err?.message).includes('cooldown')) {
+          console.warn(`yt.getVideo failed for ${id}:`, err.message);
+        }
       }
     }
 
@@ -714,10 +822,14 @@ app.get('/api/related/:videoId', async (req, res) => {
   try {
     const yt = await getYTMusic();
     let upNext = [];
-    try {
-      upNext = await yt.getUpNexts(videoId);
-    } catch (e) {
-      console.warn(`getUpNexts failed for ${videoId}:`, e.message);
+    if (isValidYTVideoId(videoId)) {
+      try {
+        upNext = await yt.getUpNexts(videoId);
+      } catch (e) {
+        if (!String(e?.message).includes('cooldown')) {
+          console.warn(`getUpNexts failed for ${videoId}:`, e.message);
+        }
+      }
     }
 
     let songs = [];

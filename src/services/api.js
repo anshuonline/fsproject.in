@@ -40,12 +40,11 @@ export const api = {
       // Identity for "Made for {name}" sections (photo used on mix covers)
       if (user?.name) params.set('name', user.name);
       if (user?.picture) params.set('photo', user.picture);
-      params.set('_t', Date.now().toString());
 
       const qs = params.toString();
       if (qs) url += `?${qs}`;
 
-      const res = await fetch(url, { cache: 'no-store' });
+      const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP error ${res.status}`);
       return await res.json();
     } catch (err) {

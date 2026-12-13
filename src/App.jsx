@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { PlayerProvider } from './context/PlayerContext';
 import { LibraryProvider } from './context/LibraryContext';
@@ -8,27 +8,49 @@ import { AuthProvider } from './context/AuthContext';
 import { MainLayout } from './layouts/MainLayout';
 import { AuthLayout } from './layouts/AuthLayout';
 
-// Pages
+// Eagerly loaded primary routes
 import { Home } from './pages/Home/Home';
-import { Explore } from './pages/Explore/Explore';
-import { Library } from './pages/Library/Library';
 import { Search } from './pages/Search/Search';
-import { Favorites } from './pages/Favorites/Favorites';
-import { PlaylistDetail } from './pages/PlaylistDetail/PlaylistDetail';
-import { AlbumDetail } from './pages/AlbumDetail/AlbumDetail';
-import { ArtistDetail } from './pages/ArtistDetail/ArtistDetail';
-import { Followed } from './pages/Followed/Followed';
-import { History } from './pages/History/History';
-import { Profile } from './pages/Profile/Profile';
-import { Settings } from './pages/Settings/Settings';
-import { GAnalyticsLayout, Dashboard, LiveNow, RegisteredUsers, TopSearches, TopSongs, AdminLogs, Daily, ListeningHours, UserActivity, Streaming } from './pages/GAnalytics';
-import { SeoAdmin } from './pages/SeoAdmin/SeoAdmin';
-import { ConfirmDelete } from './pages/ConfirmDelete/ConfirmDelete';
-import { Login } from './pages/Login/Login';
-import { Register } from './pages/Register/Register';
-import { ResetPassword } from './pages/ResetPassword/ResetPassword';
-import { PrivacyPolicy, TermsOfService, DmcaDisclaimer, Disclaimer, CookiePolicy, AboutUs, ContactUs, HowItWorks, Features, Faq } from './pages/Legal';
-import { Blog, BlogPost } from './pages/Blog';
+
+// Lazy-loaded secondary routes (code-split to keep initial bundle small)
+const Explore = lazy(() => import('./pages/Explore/Explore').then(m => ({ default: m.Explore })));
+const Library = lazy(() => import('./pages/Library/Library').then(m => ({ default: m.Library })));
+const Favorites = lazy(() => import('./pages/Favorites/Favorites').then(m => ({ default: m.Favorites })));
+const PlaylistDetail = lazy(() => import('./pages/PlaylistDetail/PlaylistDetail').then(m => ({ default: m.PlaylistDetail })));
+const AlbumDetail = lazy(() => import('./pages/AlbumDetail/AlbumDetail').then(m => ({ default: m.AlbumDetail })));
+const ArtistDetail = lazy(() => import('./pages/ArtistDetail/ArtistDetail').then(m => ({ default: m.ArtistDetail })));
+const Followed = lazy(() => import('./pages/Followed/Followed').then(m => ({ default: m.Followed })));
+const History = lazy(() => import('./pages/History/History').then(m => ({ default: m.History })));
+const Profile = lazy(() => import('./pages/Profile/Profile').then(m => ({ default: m.Profile })));
+const Settings = lazy(() => import('./pages/Settings/Settings').then(m => ({ default: m.Settings })));
+const GAnalyticsLayout = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.GAnalyticsLayout })));
+const Dashboard = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.Dashboard })));
+const LiveNow = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.LiveNow })));
+const RegisteredUsers = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.RegisteredUsers })));
+const TopSearches = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.TopSearches })));
+const TopSongs = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.TopSongs })));
+const AdminLogs = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.AdminLogs })));
+const Daily = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.Daily })));
+const ListeningHours = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.ListeningHours })));
+const UserActivity = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.UserActivity })));
+const Streaming = lazy(() => import('./pages/GAnalytics').then(m => ({ default: m.Streaming })));
+const SeoAdmin = lazy(() => import('./pages/SeoAdmin/SeoAdmin').then(m => ({ default: m.SeoAdmin })));
+const ConfirmDelete = lazy(() => import('./pages/ConfirmDelete/ConfirmDelete').then(m => ({ default: m.ConfirmDelete })));
+const Login = lazy(() => import('./pages/Login/Login').then(m => ({ default: m.Login })));
+const Register = lazy(() => import('./pages/Register/Register').then(m => ({ default: m.Register })));
+const ResetPassword = lazy(() => import('./pages/ResetPassword/ResetPassword').then(m => ({ default: m.ResetPassword })));
+const PrivacyPolicy = lazy(() => import('./pages/Legal').then(m => ({ default: m.PrivacyPolicy })));
+const TermsOfService = lazy(() => import('./pages/Legal').then(m => ({ default: m.TermsOfService })));
+const DmcaDisclaimer = lazy(() => import('./pages/Legal').then(m => ({ default: m.DmcaDisclaimer })));
+const Disclaimer = lazy(() => import('./pages/Legal').then(m => ({ default: m.Disclaimer })));
+const CookiePolicy = lazy(() => import('./pages/Legal').then(m => ({ default: m.CookiePolicy })));
+const AboutUs = lazy(() => import('./pages/Legal').then(m => ({ default: m.AboutUs })));
+const ContactUs = lazy(() => import('./pages/Legal').then(m => ({ default: m.ContactUs })));
+const HowItWorks = lazy(() => import('./pages/Legal').then(m => ({ default: m.HowItWorks })));
+const Features = lazy(() => import('./pages/Legal').then(m => ({ default: m.Features })));
+const Faq = lazy(() => import('./pages/Legal').then(m => ({ default: m.Faq })));
+const Blog = lazy(() => import('./pages/Blog').then(m => ({ default: m.Blog })));
+const BlogPost = lazy(() => import('./pages/Blog').then(m => ({ default: m.BlogPost })));
 import { ScrollToTop } from './components/Common/ScrollToTop';
 import { SharedSongHandler } from './components/Common/SharedSongHandler';
 import { SeoManager } from './components/Common/SeoManager';
@@ -60,6 +82,7 @@ export default function App() {
               <PlayerProvider>
                 <SharedSongHandler />
                 <PWAProvider>
+                <Suspense fallback={<div style={{ minHeight: '60vh' }} />}>
                 <Routes>
                   {/* Main Application with Sidebar, Header, and Player */}
                   <Route element={<MainLayout />}>
@@ -128,6 +151,7 @@ export default function App() {
                   {/* Fallback to Home */}
                   <Route path="*" element={<Navigate to="/" replace />} />
                 </Routes>
+                </Suspense>
               </PWAProvider>
             </PlayerProvider>
           </LibraryProvider>

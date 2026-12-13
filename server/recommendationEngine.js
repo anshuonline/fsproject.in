@@ -1970,9 +1970,13 @@ export async function buildAlgorithmicFeed(yt, preferences, history, cacheGet, c
         try {
           let matchedSongs = [];
 
-          // 1. Fetch official top songs directly from artist's YouTube Music profile
+          // 1. Fetch official top songs directly from artist's YouTube Music profile + searchSongs in parallel
+          const [artistSearchResults, searchRes] = await Promise.all([
+            yt.searchArtists(targetArtist).catch(() => []),
+            yt.searchSongs(`${targetArtist} songs`).catch(() => [])
+          ]);
+
           try {
-            const artistSearchResults = await yt.searchArtists(targetArtist).catch(() => []);
             const bestArtistMatch = (artistSearchResults || []).find(a => a && matchesArtist(a.name, targetArtist));
             if (bestArtistMatch && bestArtistMatch.artistId) {
               const fullArtist = await yt.getArtist(bestArtistMatch.artistId).catch(() => null);
@@ -1987,9 +1991,8 @@ export async function buildAlgorithmicFeed(yt, preferences, history, cacheGet, c
             console.warn(`Direct artist fetch failed for ${targetArtist}:`, artErr.message);
           }
 
-          // 2. Query searchSongs with strict matchesArtist filter
+          // 2. Append searchSongs results with strict matchesArtist filter
           if (matchedSongs.length < 12) {
-            const searchRes = await yt.searchSongs(`${targetArtist} songs`).catch(() => []);
             const searchHits = (searchRes || [])
               .map(formatSong)
               .filter(s => s && matchesArtist(s.artist, targetArtist, s.title) && !isSpamOrJunkSong(s));
@@ -2034,7 +2037,8 @@ export async function buildAlgorithmicFeed(yt, preferences, history, cacheGet, c
         }
 
         try {
-          const upNexts = await yt.getUpNexts(plan.videoId).catch(() => []);
+          const isYTId = /^[a-zA-Z0-9_-]{11}$/.test(plan.videoId);
+          const upNexts = isYTId ? await yt.getUpNexts(plan.videoId).catch(() => []) : [];
           let radioSongs = [];
           if (Array.isArray(upNexts) && upNexts.length > 0) {
             radioSongs = upNexts
