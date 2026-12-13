@@ -276,7 +276,11 @@ function isValidYTVideoId(id) {
 
 // Per-method 403 / timeout circuit breaker & timeout wrapper for YTMusic
 const ytMethodCooldownUntil = new Map();
-const YT_COOLDOWN_METHODS = new Set(['getUpNexts', 'getSong', 'getVideo', 'searchArtists', 'getSearchSuggestions']);
+const YT_COOLDOWN_METHODS = new Set([
+  'getUpNexts', 'getSong', 'getVideo', 'searchArtists', 'getSearchSuggestions',
+  'searchSongs', 'searchAlbums', 'searchPlaylists', 'getHomeSections',
+  'constructRequest', 'getArtist', 'getAlbum', 'getPlaylist'
+]);
 const YT_403_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes
 
 function withTimeout(promise, ms, label) {
@@ -300,7 +304,7 @@ function wrapYTMusicWithResilience(yt) {
             return Promise.reject(new Error(`cooldown active for ${methodName}`));
           }
         }
-        const timeoutMs = YT_COOLDOWN_METHODS.has(methodName) ? 4000 : 9000;
+        const timeoutMs = 3800;
         return withTimeout(
           Promise.resolve(value.apply(target, args)),
           timeoutMs,
@@ -475,11 +479,16 @@ app.get('/api/search', async (req, res) => {
       if (curated.length >= 5) return curated;
     }
 
+    // Run JioSaavn search in parallel so fallback is instant if YTMusic times out
+    const saavnPromise = searchSaavnSongs(cleaned || rawQuery, maxResults)
+      .then(list => (list || []).map(formatSaavnSongForApp).filter(Boolean))
+      .catch(() => []);
+
     const raw = await yt.searchSongs(rawQuery).catch(() => []);
     const formatted = (raw || []).map(formatSong).filter(Boolean);
     let { ranked, topScore } = rankSearchSongs(formatted, rawQuery, { matchQuery: cleaned });
 
-    const weak = ranked.length < 5 || topScore < 10;
+    const weak = formatted.length > 0 && (ranked.length < 5 || topScore < 10);
     if (weak && cleaned && cleaned.toLowerCase() !== rawQuery.toLowerCase()) {
       const alt = await yt.searchSongs(cleaned).catch(() => []);
       const altFormatted = (alt || []).map(formatSong).filter(Boolean);
@@ -489,10 +498,9 @@ app.get('/api/search', async (req, res) => {
       }
     }
 
-    // JioSaavn fallback when YTMusic is throttled/empty on server IP
+    // Merge JioSaavn songs when YTMusic is throttled/empty on server IP
     if (ranked.length < 3) {
-      const saavnRaw = await searchSaavnSongs(cleaned || rawQuery, maxResults).catch(() => []);
-      const saavnSongs = (saavnRaw || []).map(formatSaavnSongForApp).filter(Boolean);
+      const saavnSongs = await saavnPromise;
       if (saavnSongs.length > 0) {
         const existingIds = new Set(ranked.map(s => s.videoId));
         for (const s of saavnSongs) {
@@ -533,11 +541,25 @@ app.get('/api/search', async (req, res) => {
         ]);
         const songs = await songsPromise;
 
+        let rankedArtists = rankSearchArtists((artists || []).map(formatArtist).filter(Boolean), query).slice(0, 6);
+        if (rankedArtists.length === 0) {
+          const qLower = query.toLowerCase();
+          rankedArtists = TOP_100_ARTISTS
+            .filter(a => a.name.toLowerCase().includes(qLower))
+            .slice(0, 6)
+            .map(a => ({
+              artistId: a.id || a.name,
+              name: a.name,
+              thumbnail: a.image || '',
+              type: 'artist'
+            }));
+        }
+
         data = {
           songs,
           albums: rankSearchAlbums((albums || []).map(formatAlbum).filter(Boolean), query).slice(0, 6),
           playlists: rankSearchPlaylists((playlists || []).map(formatPlaylist).filter(Boolean), query).slice(0, 6),
-          artists: rankSearchArtists((artists || []).map(formatArtist).filter(Boolean), query).slice(0, 6)
+          artists: rankedArtists
         };
       }
 
