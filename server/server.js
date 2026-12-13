@@ -14,6 +14,7 @@ import db, { query, testDbConnection } from './database/db.js';
 import crypto from 'crypto';
 import {
   searchSaavnSongs,
+  formatSaavnSongForApp,
   matchSaavnSong,
   fetchSaavnTrending,
   fetchSaavnQuickPicks,
@@ -273,10 +274,10 @@ function isValidYTVideoId(id) {
   return typeof id === 'string' && /^[a-zA-Z0-9_-]{11}$/.test(id);
 }
 
-// Per-method 403 circuit breaker & timeout wrapper for YTMusic
+// Per-method 403 / timeout circuit breaker & timeout wrapper for YTMusic
 const ytMethodCooldownUntil = new Map();
 const YT_COOLDOWN_METHODS = new Set(['getUpNexts', 'getSong', 'getVideo', 'searchArtists', 'getSearchSuggestions']);
-const YT_403_COOLDOWN_MS = 3 * 60 * 1000; // 3 minutes
+const YT_403_COOLDOWN_MS = 2 * 60 * 1000; // 2 minutes
 
 function withTimeout(promise, ms, label) {
   let timer;
@@ -296,21 +297,24 @@ function wrapYTMusicWithResilience(yt) {
         if (YT_COOLDOWN_METHODS.has(methodName)) {
           const until = ytMethodCooldownUntil.get(methodName) || 0;
           if (Date.now() < until) {
-            return Promise.reject(new Error(`403 cooldown active for ${methodName}`));
+            return Promise.reject(new Error(`cooldown active for ${methodName}`));
           }
         }
-        const timeoutMs = YT_COOLDOWN_METHODS.has(methodName) ? 4500 : 6500;
+        const timeoutMs = YT_COOLDOWN_METHODS.has(methodName) ? 4000 : 9000;
         return withTimeout(
           Promise.resolve(value.apply(target, args)),
           timeoutMs,
           `yt.${methodName}`
         ).catch((err) => {
           const msg = err?.message || '';
-          if (YT_COOLDOWN_METHODS.has(methodName) && (msg.includes('403') || err?.status === 403)) {
+          if (
+            YT_COOLDOWN_METHODS.has(methodName) &&
+            (msg.includes('403') || err?.status === 403 || msg.includes('timed out'))
+          ) {
             const wasCooling = Date.now() < (ytMethodCooldownUntil.get(methodName) || 0);
             ytMethodCooldownUntil.set(methodName, Date.now() + YT_403_COOLDOWN_MS);
             if (!wasCooling) {
-              console.warn(`[YTMusic] ${methodName} hit 403 — cooling down for 3m`);
+              console.warn(`[YTMusic] ${methodName} failed (${msg}) — cooling down for 2m`);
             }
           }
           throw err;
@@ -425,11 +429,13 @@ app.get('/api/home', async (req, res) => {
         userLikes,
         userMeta
       );
-      setCache(cacheKey, built, 10 * 60 * 1000); // 10 min cache
+      if (built?.sections?.length > 0) {
+        setCache(cacheKey, built, 10 * 60 * 1000); // 10 min cache
+      }
       return built;
     });
 
-    res.set('Cache-Control', cacheControl);
+    res.set('Cache-Control', feed?.sections?.length > 0 ? cacheControl : 'no-store');
     res.json(feed);
   } catch (err) {
     console.error('Error fetching home feed:', err);
@@ -483,6 +489,21 @@ app.get('/api/search', async (req, res) => {
       }
     }
 
+    // JioSaavn fallback when YTMusic is throttled/empty on server IP
+    if (ranked.length < 3) {
+      const saavnRaw = await searchSaavnSongs(cleaned || rawQuery, maxResults).catch(() => []);
+      const saavnSongs = (saavnRaw || []).map(formatSaavnSongForApp).filter(Boolean);
+      if (saavnSongs.length > 0) {
+        const existingIds = new Set(ranked.map(s => s.videoId));
+        for (const s of saavnSongs) {
+          if (!existingIds.has(s.videoId)) {
+            ranked.push(s);
+            existingIds.add(s.videoId);
+          }
+        }
+      }
+    }
+
     return ranked.slice(0, maxResults);
   }
 
@@ -520,11 +541,28 @@ app.get('/api/search', async (req, res) => {
         };
       }
 
-      setCache(cacheKey, data, 15 * 60 * 1000);
+      const hasResults =
+        (data.songs?.length || 0) +
+        (data.albums?.length || 0) +
+        (data.playlists?.length || 0) +
+        (data.artists?.length || 0) > 0;
+
+      if (hasResults) {
+        setCache(cacheKey, data, 15 * 60 * 1000);
+      }
       return data;
     });
 
-    res.set('Cache-Control', 'public, max-age=180, s-maxage=300, stale-while-revalidate=600');
+    const hasResults =
+      (responseData.songs?.length || 0) +
+      (responseData.albums?.length || 0) +
+      (responseData.playlists?.length || 0) +
+      (responseData.artists?.length || 0) > 0;
+
+    res.set(
+      'Cache-Control',
+      hasResults ? 'public, max-age=180, s-maxage=300, stale-while-revalidate=600' : 'no-store'
+    );
     res.json(responseData);
   } catch (err) {
     console.error(`Search error for "${query}":`, err);
