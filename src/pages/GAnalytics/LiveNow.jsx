@@ -115,23 +115,46 @@ export function LiveNow() {
             <p>Koi gana play nahi ho raha right now</p>
           </div>
         ) : (
-          <div className="fs-ga-live-np-grid">
+          <div className="fs-ga-list-container">
+            <div className="fs-ga-np-header">
+              <span>Track</span>
+              <span>Listener</span>
+              <span className="fs-ga-np-head-location">Location</span>
+              <span className="fs-ga-np-head-status">Status</span>
+            </div>
             {playingUsers.map((u, i) => (
-              <div key={`np-${u.visitorId}-${i}`} className="fs-ga-live-np-card">
-                <img src={u.currentSong.thumbnail} alt={u.currentSong.title} className="fs-ga-live-np-thumb" loading="lazy" />
-                <div className="fs-ga-live-np-body">
-                  <span className="fs-ga-live-np-title truncate">{u.currentSong.title}</span>
-                  <span className="fs-ga-live-np-artist truncate">{u.currentSong.artist}</span>
-                  <div className="fs-ga-live-np-meta">
-                    <span className={`fs-ga-badge ${u.type}`}>
-                      {u.type === 'registered' ? (u.name || 'Registered') : 'Guest'}
-                    </span>
-                    {u.city && (
-                      <span className="fs-ga-live-np-location truncate"><MapPin size={11} /> {u.city}</span>
-                    )}
+              <div key={`np-${u.visitorId}-${i}`} className="fs-ga-np-row">
+                <div className="fs-ga-np-track">
+                  <span className="fs-ga-np-eq" aria-hidden="true">
+                    <i /><i /><i />
+                  </span>
+                  <img src={u.currentSong.thumbnail} alt={u.currentSong.title} className="fs-ga-np-thumb" loading="lazy" />
+                  <div className="fs-ga-np-info">
+                    <span className="fs-ga-np-title truncate">{u.currentSong.title}</span>
+                    <span className="fs-ga-np-artist truncate">{u.currentSong.artist}</span>
                   </div>
                 </div>
-                <Music2 size={14} className="fs-ga-live-np-eq" />
+                <div className="fs-ga-np-listener">
+                  <span className={`fs-ga-badge ${u.type}`}>
+                    <span className="truncate">
+                      {u.type === 'registered' ? (u.name || 'Registered') : guestLabel(u.visitorId)}
+                    </span>
+                  </span>
+                </div>
+                <div className="fs-ga-np-location">
+                  {u.city ? (
+                    <>
+                      <MapPin size={13} />
+                      <span className="truncate">{u.city}</span>
+                    </>
+                  ) : (
+                    <span className="fs-ga-live-unknown">Unknown</span>
+                  )}
+                </div>
+                <div className="fs-ga-np-status">
+                  <span className="fs-ga-np-live-dot" />
+                  <span>Live</span>
+                </div>
               </div>
             ))}
           </div>
